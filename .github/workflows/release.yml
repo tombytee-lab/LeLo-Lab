@@ -1,0 +1,149 @@
+name: Build and Release LeLo
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+      - "V*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lelo-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Compute next release version and tag
+        id: ver
+        shell: python
+        run: |
+          import subprocess, sys
+          sys.exit(subprocess.call([sys.executable, "scripts/compute_version.py"]))
+
+      - name: Restore and run unit tests
+        shell: pwsh
+        run: |
+          dotnet test tests/LeLo.Core.Tests/LeLo.Core.Tests.csproj -c Release --nologo --verbosity normal
+
+      - name: Publish portable Windows executable (single-file x64)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.display_tag }}"
+          $semver = "${{ steps.ver.outputs.semver }}"
+          $asmVer = "${{ steps.ver.outputs.assembly_version }}"
+
+          New-Item -ItemType Directory -Force -Path "dist/portable", "dist/release" | Out-Null
+
+          dotnet publish src/LeLo.App/LeLo.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:Version=$semver `
+            -p:AssemblyVersion=$asmVer `
+            -p:FileVersion=$asmVer `
+            -p:InformationalVersion=$tag `
+            -p:IncludeSourceRevisionInInformationalVersion=false `
+            -o dist/portable
+
+          Copy-Item "dist/portable/LeLo.exe" "dist/release/LeLo-$tag-win-x64-portable.exe" -Force
+
+      - name: Publish installer payload (x64)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.display_tag }}"
+          $semver = "${{ steps.ver.outputs.semver }}"
+          $asmVer = "${{ steps.ver.outputs.assembly_version }}"
+
+          New-Item -ItemType Directory -Force -Path "dist/app" | Out-Null
+
+          dotnet publish src/LeLo.App/LeLo.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=false `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:Version=$semver `
+            -p:AssemblyVersion=$asmVer `
+            -p:FileVersion=$asmVer `
+            -p:InformationalVersion=$tag `
+            -p:IncludeSourceRevisionInInformationalVersion=false `
+            -o dist/app
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) could not be found."
+          }
+          echo "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build Windows installer (.exe)
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.display_tag }}"
+          $asmVer = "${{ steps.ver.outputs.assembly_version }}"
+          $baseName = "LeLo-$tag-win-x64-setup"
+
+          & "$env:ISCC_PATH" `
+            "/DMyAppVersion=$tag" `
+            "/DMyAppNumericVersion=$asmVer" `
+            "/DSourceDir=$PWD\dist\app" `
+            "/DOutputDir=$PWD\dist\release" `
+            "/DOutputBaseFilename=$baseName" `
+            "installer\LeLo.iss"
+
+          Get-ChildItem dist/release
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.ver.outputs.display_tag }}"
+          $title = "${{ steps.ver.outputs.release_title }}"
+          $setup = "dist/release/LeLo-$tag-win-x64-setup.exe"
+          $portable = "dist/release/LeLo-$tag-win-x64-portable.exe"
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setup $portable --clobber
+            gh release edit $tag --title "$title"
+          } else {
+            gh release create $tag $setup $portable `
+              --target "${{ github.sha }}" `
+              --title "$title" `
+              --notes ""
+          }
